@@ -1,12 +1,62 @@
 import { pool } from '../config/db.js';
 import {
-    notificarIncidenteCreado,
+    notificarNuevoIncidente,
+    notificarEvidenciaActualizada,
     notificarCambioEstado,
-    notificarConfirmacion
+    notificarConfirmacion,
+    notificarNuevaNotificacion
 } from './socket.service.js';
+import { obtenerUbicacionPorCoordenadas } from './geocoding.service.js';
+import { subirImagenIncidente, eliminarImagenPorUrl } from './storage.service.js';
+import { analizarIncidenteConIA } from './ia.service.js';
+import { esUuidValido, normalizarTexto } from '../utils/validators.js';
 
 const ESTADOS_VALIDOS = ['REGISTRADO', 'EVALUACION', 'REPARACION', 'RESUELTO', 'DESESTIMADO'];
-const SEVERIDADES_VALIDAS = ['BAJA', 'MEDIA', 'ALTA', 'CRITICA'];
+const CATEGORIAS_EMPRESA_ESTATAL = new Set(['CAT-03', 'CAT-04']);
+const MENSAJE_SIN_JURISDICCION = 'Lo sentimos, no hay una entidad con jurisdicción en tu ubicación para este tipo de incidente.';
+
+const SELECT_INCIDENTE_ENRIQUECIDO = `
+    SELECT
+        i.id,
+        i.ticket_folio,
+        i.entidad_asignada_id,
+        ep.sigla AS entidad_sigla,
+        ep.nombre_oficial AS entidad_nombre,
+        i.usuario_creador_id,
+        uc.dni AS ciudadano_dni,
+        uc.email AS ciudadano_email,
+        uc.nombres AS ciudadano_nombres,
+        uc.apellidos AS ciudadano_apellidos,
+        uc.nombres AS creador_nombres,
+        uc.apellidos AS creador_apellidos,
+        i.categoria_id,
+        ci.nombre AS categoria_nombre,
+        ci.icono_identificador AS categoria_icono,
+        i.latitud,
+        i.longitud,
+        i.direccion_referencial,
+        i.distrito,
+        i.severidad,
+        i.estado,
+        i.observaciones_ciudadano,
+        i.foto_url,
+        i.ia_diagnostico,
+        i.ia_confianza,
+        i.ia_severidad,
+        i.ia_recomendacion,
+        i.motivo_desestimacion,
+        i.operador_resolucion_id,
+        uo.nombres AS operador_resolucion_nombres,
+        uo.apellidos AS operador_resolucion_apellidos,
+        i.confirmaciones_count,
+        i.creado_en,
+        i.actualizado_en
+    FROM incidentes i
+    INNER JOIN categorias_incidentes ci ON i.categoria_id = ci.id
+    INNER JOIN entidades_publicas ep ON i.entidad_asignada_id = ep.id
+    LEFT JOIN usuarios uc ON i.usuario_creador_id = uc.id
+    LEFT JOIN usuarios uo ON i.operador_resolucion_id = uo.id
+`;
 
 const crearError = (mensaje, statusCode = 400) => {
     const error = new Error(mensaje);
@@ -14,135 +64,84 @@ const crearError = (mensaje, statusCode = 400) => {
     return error;
 };
 
-export const generarFolio = async (dbClient = pool) => {
-    const anio = new Date().getFullYear();
-    const patron = `TKT-${anio}-%`;
+const validarCoordenadas = (latitud, longitud) => {
+    const lat = Number(latitud);
+    const lng = Number(longitud);
 
-    const { rows } = await dbClient.query(
-        `SELECT MAX(CAST(SUBSTRING(ticket_folio FROM '^TKT-[0-9]{4}-([0-9]+)$') AS INTEGER)) AS max_num
-         FROM incidentes
-         WHERE ticket_folio LIKE $1`,
-        [patron]
-    );
-
-    const maxNum = rows[0]?.max_num;
-    const siguiente = (maxNum !== null && maxNum !== undefined) ? Number(maxNum) + 1 : 1;
-    return `TKT-${anio}-${String(siguiente).padStart(4, '0')}`;
-};
-
-export const listarIncidentes = async (usuario) => {
-    let query = `
-        SELECT 
-            i.id,
-            i.ticket_folio,
-            i.entidad_asignada_id,
-            ep.sigla AS entidad_sigla,
-            ep.nombre_oficial AS entidad_nombre,
-            i.usuario_creador_id,
-            uc.nombres AS creador_nombres,
-            uc.apellidos AS creador_apellidos,
-            i.categoria_id,
-            ci.nombre AS categoria_nombre,
-            ci.icono_identificador AS categoria_icono,
-            i.latitud,
-            i.longitud,
-            i.direccion_referencial,
-            i.distrito,
-            i.severidad,
-            i.estado,
-            i.observaciones_ciudadano,
-            i.foto_url,
-            i.ia_diagnostico,
-            i.ia_confianza,
-            i.ia_severidad,
-            i.ia_recomendacion,
-            i.motivo_desestimacion,
-            i.operador_resolucion_id,
-            uo.nombres AS operador_resolucion_nombres,
-            uo.apellidos AS operador_resolucion_apellidos,
-            i.confirmaciones_count,
-            i.creado_en,
-            i.actualizado_en
-        FROM incidentes i
-        INNER JOIN categorias_incidentes ci ON i.categoria_id = ci.id
-        INNER JOIN entidades_publicas ep ON i.entidad_asignada_id = ep.id
-        LEFT JOIN usuarios uc ON i.usuario_creador_id = uc.id
-        LEFT JOIN usuarios uo ON i.operador_resolucion_id = uo.id
-    `;
-
-    const params = [];
-
-    if (usuario.rol === 'OPERADOR_ENTIDAD') {
-        if (!usuario.entidad_id) {
-            throw crearError('El operador no tiene una entidad asignada', 403);
-        }
-        query += ` WHERE i.entidad_asignada_id = $1`;
-        params.push(usuario.entidad_id);
+    if (!Number.isFinite(lat) || !Number.isFinite(lng)) {
+        throw crearError('Las coordenadas latitud y longitud deben ser valores numéricos válidos', 400);
     }
 
-    query += ` ORDER BY i.creado_en DESC`;
+    if (lat < -90 || lat > 90 || lng < -180 || lng > 180) {
+        throw crearError('Las coordenadas están fuera de rango: latitud [-90, 90], longitud [-180, 180]', 400);
+    }
 
-    const { rows } = await pool.query(query, params);
-    return rows;
+    return { lat, lng };
 };
 
-export const obtenerIncidentePorId = async (id, usuario) => {
-    const query = `
-        SELECT 
-            i.id,
-            i.ticket_folio,
-            i.entidad_asignada_id,
-            ep.sigla AS entidad_sigla,
-            ep.nombre_oficial AS entidad_nombre,
-            i.usuario_creador_id,
-            uc.nombres AS creador_nombres,
-            uc.apellidos AS creador_apellidos,
-            i.categoria_id,
-            ci.nombre AS categoria_nombre,
-            ci.icono_identificador AS categoria_icono,
-            i.latitud,
-            i.longitud,
-            i.direccion_referencial,
-            i.distrito,
-            i.severidad,
-            i.estado,
-            i.observaciones_ciudadano,
-            i.foto_url,
-            i.ia_diagnostico,
-            i.ia_confianza,
-            i.ia_severidad,
-            i.ia_recomendacion,
-            i.motivo_desestimacion,
-            i.operador_resolucion_id,
-            uo.nombres AS operador_resolucion_nombres,
-            uo.apellidos AS operador_resolucion_apellidos,
-            i.confirmaciones_count,
-            i.creado_en,
-            i.actualizado_en
-        FROM incidentes i
-        INNER JOIN categorias_incidentes ci ON i.categoria_id = ci.id
-        INNER JOIN entidades_publicas ep ON i.entidad_asignada_id = ep.id
-        LEFT JOIN usuarios uc ON i.usuario_creador_id = uc.id
-        LEFT JOIN usuarios uo ON i.operador_resolucion_id = uo.id
-        WHERE i.id = $1
-    `;
+const sanitizarUrlFotoExterna = (url) => {
+    if (!url || typeof url !== 'string') return null;
+    const trimmed = url.trim();
+    if (!trimmed || trimmed.toLowerCase().startsWith('data:')) {
+        return null;
+    }
+    try {
+        const parsed = new URL(trimmed);
+        if (parsed.protocol !== 'https:') {
+            return null;
+        }
+        return trimmed;
+    } catch {
+        return null;
+    }
+};
 
-    const { rows } = await pool.query(query, [id]);
+const obtenerHoraLima24h = () => {
+    return new Intl.DateTimeFormat('es-PE', {
+        timeZone: 'America/Lima',
+        hour: '2-digit',
+        minute: '2-digit',
+        hour12: false
+    }).format(new Date());
+};
+
+const contarReportesSimilaresCercanos = async ({ categoriaId, lat, lng, excluirIncidenteId = null }) => {
+    const params = [categoriaId, lat, lng];
+    let filtroExclusion = '';
+    if (excluirIncidenteId) {
+        filtroExclusion = 'AND id <> $4';
+        params.push(excluirIncidenteId);
+    }
+
+    const { rows } = await pool.query(
+        `SELECT COUNT(*)::INT AS total
+         FROM incidentes
+         WHERE categoria_id = $1
+           AND estado NOT IN ('RESUELTO', 'DESESTIMADO')
+           AND creado_en >= NOW() - INTERVAL '2 hours'
+           ${filtroExclusion}
+           AND (6371 * acos(
+               LEAST(1.0, GREATEST(-1.0,
+                   cos(radians($2)) * cos(radians(latitud)) * cos(radians(longitud) - radians($3)) +
+                   sin(radians($2)) * sin(radians(latitud))
+               ))
+           )) <= 0.3`,
+        params
+    );
+    return rows[0]?.total || 0;
+};
+
+const obtenerDetalleIncidente = async (id) => {
+    const { rows } = await pool.query(`${SELECT_INCIDENTE_ENRIQUECIDO} WHERE i.id = $1`, [id]);
 
     if (rows.length === 0) {
-        throw crearError('Incidente no encontrado', 404);
+        return null;
     }
 
     const incidente = rows[0];
 
-    // Validación de aislamiento multiorganizacional para OPERADOR_ENTIDAD
-    if (usuario.rol === 'OPERADOR_ENTIDAD' && incidente.entidad_asignada_id !== usuario.entidad_id) {
-        throw crearError('Acceso no autorizado a este incidente', 403);
-    }
-
-    // Obtener confirmaciones del incidente
     const { rows: confirmaciones } = await pool.query(
-        `SELECT 
+        `SELECT
             c.id,
             c.incidente_id,
             c.usuario_id,
@@ -157,9 +156,8 @@ export const obtenerIncidentePorId = async (id, usuario) => {
         [id]
     );
 
-    // Obtener historial de estados del incidente
     const { rows: historial } = await pool.query(
-        `SELECT 
+        `SELECT
             h.id,
             h.incidente_id,
             h.operador_id,
@@ -183,58 +181,249 @@ export const obtenerIncidentePorId = async (id, usuario) => {
     };
 };
 
-export const crearIncidente = async (datos, usuarioId) => {
+export const resolverEntidadCompetente = async ({ categoriaId, distrito }) => {
+    if (!categoriaId || !String(categoriaId).trim()) {
+        throw crearError('El parámetro categoria_id es obligatorio', 400);
+    }
+
+    const { rows: categorias } = await pool.query(
+        `SELECT id, nombre, severidad_defecto, entidad_responsable_id
+         FROM categorias_incidentes
+         WHERE id = $1`,
+        [String(categoriaId).trim()]
+    );
+
+    if (categorias.length === 0) {
+        throw crearError('Categoría de incidente no encontrada', 400);
+    }
+
+    const categoria = categorias[0];
+    const tipoRequerido = CATEGORIAS_EMPRESA_ESTATAL.has(categoria.id)
+        ? 'EMPRESA_ESTATAL'
+        : 'MUNICIPALIDAD';
+    const distritoNormalizado = normalizarTexto(distrito);
+
+    if (!distritoNormalizado) {
+        return {
+            cobertura: false,
+            entidad_asignada: null,
+            mensaje: MENSAJE_SIN_JURISDICCION
+        };
+    }
+
+    const { rows: entidades } = await pool.query(
+        `SELECT id, sigla, nombre_oficial, tipo
+         FROM entidades_publicas
+         WHERE activa = TRUE
+           AND tipo = $1
+           AND $2 = ANY(distritos_cobertura)
+         ORDER BY sigla ASC
+         LIMIT 1`,
+        [tipoRequerido, distritoNormalizado]
+    );
+
+    if (entidades.length === 0) {
+        return {
+            cobertura: false,
+            entidad_asignada: null,
+            mensaje: MENSAJE_SIN_JURISDICCION
+        };
+    }
+
+    const entidad = entidades[0];
+    return {
+        cobertura: true,
+        entidad_asignada: {
+            id: entidad.id,
+            sigla: entidad.sigla,
+            nombre: entidad.nombre_oficial,
+            tipo: entidad.tipo
+        },
+        mensaje: null
+    };
+};
+
+export const consultarUbicacion = async ({ lat, lng, categoriaId }) => {
+    if (lat === undefined || lat === null || lat === '' || lng === undefined || lng === null || lng === '') {
+        throw crearError('Los parámetros lat y lng son obligatorios', 400);
+    }
+
+    const { lat: latNum, lng: lngNum } = validarCoordenadas(lat, lng);
+    const ubicacion = await obtenerUbicacionPorCoordenadas(latNum, lngNum);
+
+    if (categoriaId) {
+        const resolucion = await resolverEntidadCompetente({
+            categoriaId,
+            distrito: ubicacion.distrito
+        });
+
+        return {
+            distrito: ubicacion.distrito,
+            direccion_referencial: ubicacion.direccion_referencial,
+            fuente: ubicacion.fuente,
+            cobertura: resolucion.cobertura,
+            entidad_asignada: resolucion.entidad_asignada,
+            mensaje: resolucion.mensaje
+        };
+    }
+
+    return {
+        distrito: ubicacion.distrito,
+        direccion_referencial: ubicacion.direccion_referencial,
+        fuente: ubicacion.fuente,
+        cobertura: null,
+        entidad_asignada: null,
+        mensaje: null
+    };
+};
+
+export const generarFolio = async (dbClient = pool) => {
+    const anio = new Date().getFullYear();
+    const patron = `TKT-${anio}-%`;
+
+    const { rows } = await dbClient.query(
+        `SELECT MAX(CAST(SUBSTRING(ticket_folio FROM '^TKT-[0-9]{4}-([0-9]+)$') AS INTEGER)) AS max_num
+         FROM incidentes
+         WHERE ticket_folio LIKE $1`,
+        [patron]
+    );
+
+    const maxNum = rows[0]?.max_num;
+    const siguiente = (maxNum !== null && maxNum !== undefined) ? Number(maxNum) + 1 : 1;
+    return `TKT-${anio}-${String(siguiente).padStart(4, '0')}`;
+};
+
+export const listarIncidentes = async (usuario) => {
+    let query = SELECT_INCIDENTE_ENRIQUECIDO;
+    const params = [];
+
+    if (usuario.rol === 'OPERADOR_ENTIDAD') {
+        if (!usuario.entidad_id) {
+            throw crearError('El operador no tiene una entidad asignada', 403);
+        }
+        query += ` WHERE i.entidad_asignada_id = $1`;
+        params.push(usuario.entidad_id);
+    }
+
+    query += ` ORDER BY i.creado_en DESC`;
+
+    const { rows } = await pool.query(query, params);
+    return rows;
+};
+
+export const obtenerIncidentePorId = async (id, usuario) => {
+    if (!esUuidValido(id)) {
+        throw crearError('El identificador del incidente no es un UUID válido', 400);
+    }
+
+    const incidente = await obtenerDetalleIncidente(id);
+
+    if (!incidente) {
+        throw crearError('Incidente no encontrado', 404);
+    }
+
+    if (usuario.rol === 'OPERADOR_ENTIDAD' && incidente.entidad_asignada_id !== usuario.entidad_id) {
+        throw crearError('Acceso no autorizado a este incidente', 403);
+    }
+
+    return incidente;
+};
+
+export const crearIncidente = async (datos, usuarioId, file = null) => {
     const {
         categoria_id,
         latitud,
         longitud,
         direccion_referencial,
         distrito,
-        severidad,
         observaciones_ciudadano,
-        foto_url,
-        ia_diagnostico,
-        ia_confianza,
-        ia_severidad,
-        ia_recomendacion
-    } = datos;
+        foto_url
+    } = datos || {};
 
-    if (!categoria_id || latitud === undefined || longitud === undefined || !direccion_referencial || !distrito) {
-        throw crearError('categoria_id, latitud, longitud, direccion_referencial y distrito son campos obligatorios', 400);
+    if (!categoria_id || latitud === undefined || longitud === undefined) {
+        throw crearError('categoria_id, latitud y longitud son campos obligatorios', 400);
     }
 
-    const lat = parseFloat(latitud);
-    const lng = parseFloat(longitud);
-    if (isNaN(lat) || isNaN(lng)) {
-        throw crearError('Las coordenadas latitud y longitud deben ser valores numéricos válidos', 400);
+    const { lat, lng } = validarCoordenadas(latitud, longitud);
+
+    let observacionesLimpias = null;
+    if (observaciones_ciudadano !== undefined && observaciones_ciudadano !== null) {
+        const trimmed = String(observaciones_ciudadano).trim();
+        if (trimmed.length > 300) {
+            throw crearError('La descripción adicional no puede superar los 300 caracteres.', 400);
+        }
+        observacionesLimpias = trimmed || null;
     }
 
-    // Resolver entidad asignada a partir de la categoría
+    // Consultar categoría para validar existencia y derivar severidad exclusivamente desde BD
     const { rows: categorias } = await pool.query(
-        `SELECT id, entidad_responsable_id, severidad_defecto 
-         FROM categorias_incidentes 
+        `SELECT id, nombre, severidad_defecto
+         FROM categorias_incidentes
          WHERE id = $1`,
-        [categoria_id]
+        [String(categoria_id).trim()]
     );
 
     if (categorias.length === 0) {
-        throw crearError('Categoría de incidente no encontrada', 404);
+        throw crearError('Categoría de incidente no encontrada', 400);
     }
 
     const categoria = categorias[0];
-    const entidadAsignadaId = categoria.entidad_responsable_id;
+    const severidadFinal = categoria.severidad_defecto || 'MEDIA';
 
-    // Determinar severidad
-    let severidadFinal = categoria.severidad_defecto || 'MEDIA';
-    if (severidad && SEVERIDADES_VALIDAS.includes(severidad)) {
-        severidadFinal = severidad;
+    // Resolver ubicación real vía Nominatim (con fallback al body si falla Nominatim)
+    const ubicacion = await obtenerUbicacionPorCoordenadas(lat, lng);
+    const distritoFinal = ubicacion.distrito || (distrito ? String(distrito).trim() : '');
+    const direccionFinal = (direccion_referencial && String(direccion_referencial).trim())
+        || ubicacion.direccion_referencial
+        || 'Ubicación georreferenciada';
+
+    // Fuente única de resolución jurisdiccional (validar cobertura antes de Storage e IA)
+    const resolucion = await resolverEntidadCompetente({
+        categoriaId: categoria.id,
+        distrito: distritoFinal
+    });
+
+    if (!resolucion.cobertura) {
+        throw crearError(resolucion.mensaje, 422);
     }
 
+    const entidadAsignadaId = resolucion.entidad_asignada.id;
+
+    // Recolección de contexto real sin PII para IA + carga de evidencia
+    const horaLima = obtenerHoraLima24h();
+    const reportesSimilaresCercanos = await contarReportesSimilaresCercanos({
+        categoriaId: categoria.id,
+        lat,
+        lng
+    });
+
+    let fotoUrlFinal = null;
+    let fotoSubidaEnStorage = false;
+
+    if (file) {
+        fotoUrlFinal = await subirImagenIncidente(file, 'reportes');
+        fotoSubidaEnStorage = true;
+    } else {
+        fotoUrlFinal = sanitizarUrlFotoExterna(foto_url);
+    }
+
+    // Análisis IA generado exclusivamente en backend (se ignora cualquier ia_* del cliente)
+    const resultadoIA = await analizarIncidenteConIA({
+        file: file ? { buffer: file.buffer, mimetype: file.mimetype } : null,
+        categoria_nombre: categoria.nombre,
+        severidad: severidadFinal,
+        distrito: distritoFinal,
+        direccion_referencial: direccionFinal,
+        observaciones_ciudadano: observacionesLimpias,
+        hora_lima: horaLima,
+        reportes_similares_cercanos: reportesSimilaresCercanos
+    });
+
     const client = await pool.connect();
+    let incidenteCreadoId = null;
     try {
         await client.query('BEGIN');
 
-        // Generar folio correlativo anual
         const ticketFolio = await generarFolio(client);
 
         const { rows: nuevosIncidentes } = await client.query(
@@ -258,29 +447,28 @@ export const crearIncidente = async (datos, usuarioId) => {
                 confirmaciones_count
             ) VALUES (
                 $1, $2, $3, $4, $5, $6, $7, $8, $9, 'REGISTRADO', $10, $11, $12, $13, $14, $15, 1
-            ) RETURNING *`,
+            ) RETURNING id`,
             [
                 ticketFolio,
                 entidadAsignadaId,
                 usuarioId,
-                categoria_id,
+                categoria.id,
                 lat,
                 lng,
-                direccion_referencial.trim(),
-                distrito.trim(),
+                direccionFinal,
+                distritoFinal,
                 severidadFinal,
-                observaciones_ciudadano ? observaciones_ciudadano.trim() : null,
-                foto_url || null,
-                ia_diagnostico || null,
-                ia_confianza !== undefined && ia_confianza !== null ? parseFloat(ia_confianza) : null,
-                ia_severidad || null,
-                ia_recomendacion || null
+                observacionesLimpias,
+                fotoUrlFinal,
+                resultadoIA.ia_diagnostico,
+                resultadoIA.ia_confianza,
+                resultadoIA.ia_severidad,
+                resultadoIA.ia_recomendacion
             ]
         );
 
-        const incidenteCreado = nuevosIncidentes[0];
+        incidenteCreadoId = nuevosIncidentes[0].id;
 
-        // Registrar primer estado en el historial de auditoría
         await client.query(
             `INSERT INTO historial_estados_incidente (
                 incidente_id,
@@ -289,27 +477,202 @@ export const crearIncidente = async (datos, usuarioId) => {
                 estado_nuevo,
                 nota_observacion
             ) VALUES ($1, $2, NULL, 'REGISTRADO', 'Reporte ciudadano inicial')`,
-            [incidenteCreado.id, usuarioId]
+            [incidenteCreadoId, usuarioId]
         );
 
         await client.query('COMMIT');
-        notificarIncidenteCreado(incidenteCreado);
-        return incidenteCreado;
     } catch (error) {
         await client.query('ROLLBACK');
+        if (fotoSubidaEnStorage && fotoUrlFinal) {
+            await eliminarImagenPorUrl(fotoUrlFinal);
+        }
         throw error;
     } finally {
         client.release();
     }
+
+    const incidenteEnriquecido = await obtenerDetalleIncidente(incidenteCreadoId);
+    notificarNuevoIncidente(incidenteEnriquecido);
+
+    return {
+        ...incidenteEnriquecido,
+        ia_fuente: resultadoIA.fuente
+    };
 };
 
-export const cambiarEstado = async (incidenteId, { nuevoEstado, motivoDesestimacion, notaObservacion }, operador) => {
+export const notificarCiudadanoIncidente = async (incidenteId, payload = {}, usuario, ioInstance = null) => {
+    if (!esUuidValido(incidenteId)) {
+        throw crearError('El identificador del incidente no es un UUID válido', 400);
+    }
+
+    const { rows: incidentes } = await pool.query(
+        `SELECT id, ticket_folio, entidad_asignada_id, usuario_creador_id
+         FROM incidentes
+         WHERE id = $1`,
+        [incidenteId]
+    );
+
+    if (incidentes.length === 0) {
+        throw crearError('Incidente no encontrado', 404);
+    }
+
+    const incidente = incidentes[0];
+
+    if (usuario.rol === 'OPERADOR_ENTIDAD' && incidente.entidad_asignada_id !== usuario.entidad_id) {
+        throw crearError('No tiene permisos para notificar sobre incidentes de otra entidad.', 403);
+    }
+
+    const { titulo, mensaje, tipo } = payload || {};
+    const tituloTrim = titulo !== undefined && titulo !== null ? String(titulo).trim() : '';
+    if (!tituloTrim) {
+        throw crearError('El título de la notificación es obligatorio.', 400);
+    }
+    if (tituloTrim.length > 120) {
+        throw crearError('El título de la notificación no puede superar los 120 caracteres.', 400);
+    }
+
+    const mensajeTrim = mensaje !== undefined && mensaje !== null ? String(mensaje).trim() : '';
+    if (!mensajeTrim) {
+        throw crearError('El mensaje de la notificación es obligatorio.', 400);
+    }
+    if (mensajeTrim.length > 500) {
+        throw crearError('El mensaje de la notificación no puede superar los 500 caracteres.', 400);
+    }
+
+    const tipoTrim = tipo !== undefined && tipo !== null && String(tipo).trim()
+        ? String(tipo).trim().toUpperCase()
+        : 'SOLICITUD_EVIDENCIA';
+    if (tipoTrim.length > 50) {
+        throw crearError('El tipo de notificación no puede superar los 50 caracteres.', 400);
+    }
+
+    const prefijoFolio = `[${incidente.ticket_folio}] `;
+    const tituloConFolio = tituloTrim.includes(`[${incidente.ticket_folio}]`)
+        ? tituloTrim
+        : `${prefijoFolio}${tituloTrim}`.slice(0, 120);
+
+    const { rows: notificaciones } = await pool.query(
+        `INSERT INTO notificaciones_usuario (usuario_id, titulo, mensaje, tipo)
+         VALUES ($1, $2, $3, $4)
+         RETURNING id, usuario_id, titulo, mensaje, tipo, leido, creado_en`,
+        [incidente.usuario_creador_id, tituloConFolio, mensajeTrim, tipoTrim]
+    );
+
+    const notificacionCreada = notificaciones[0];
+    notificarNuevaNotificacion(incidente.usuario_creador_id, notificacionCreada, ioInstance);
+
+    return notificacionCreada;
+};
+
+export const actualizarEvidenciaIncidente = async (incidenteId, usuario, file = null) => {
+    if (!esUuidValido(incidenteId)) {
+        throw crearError('El identificador del incidente no es un UUID válido', 400);
+    }
+
+    if (!file || !file.buffer) {
+        throw crearError('Debe adjuntar una imagen válida (JPG, PNG o WEBP) para actualizar la evidencia.', 400);
+    }
+
+    const { rows: incidentes } = await pool.query(
+        `SELECT i.id, i.ticket_folio, i.usuario_creador_id, i.entidad_asignada_id,
+                i.estado, i.foto_url, i.distrito, i.direccion_referencial,
+                i.observaciones_ciudadano, i.latitud, i.longitud, i.categoria_id,
+                i.severidad, ci.nombre AS categoria_nombre, ci.severidad_defecto
+         FROM incidentes i
+         INNER JOIN categorias_incidentes ci ON i.categoria_id = ci.id
+         WHERE i.id = $1`,
+        [incidenteId]
+    );
+
+    if (incidentes.length === 0) {
+        throw crearError('Incidente no encontrado', 404);
+    }
+
+    const incidente = incidentes[0];
+
+    if (incidente.usuario_creador_id !== usuario.id) {
+        throw crearError('Solo el ciudadano que registró el incidente puede actualizar su evidencia.', 403);
+    }
+
+    if (incidente.estado !== 'REGISTRADO' && incidente.estado !== 'EVALUACION') {
+        throw crearError('Solo puedes actualizar la evidencia mientras el incidente esté en estado Registrado o En Evaluación.', 400);
+    }
+
+    const fotoAnteriorUrl = incidente.foto_url;
+    const nuevaFotoUrl = await subirImagenIncidente(file, 'reportes');
+
+    try {
+        const horaLima = obtenerHoraLima24h();
+        const reportesSimilaresCercanos = await contarReportesSimilaresCercanos({
+            categoriaId: incidente.categoria_id,
+            lat: incidente.latitud,
+            lng: incidente.longitud,
+            excluirIncidenteId: incidente.id
+        });
+
+        const severidadFinal = incidente.severidad_defecto || incidente.severidad || 'MEDIA';
+        const resultadoIA = await analizarIncidenteConIA({
+            file: { buffer: file.buffer, mimetype: file.mimetype },
+            categoria_nombre: incidente.categoria_nombre,
+            severidad: severidadFinal,
+            distrito: incidente.distrito,
+            direccion_referencial: incidente.direccion_referencial,
+            observaciones_ciudadano: incidente.observaciones_ciudadano,
+            hora_lima: horaLima,
+            reportes_similares_cercanos: reportesSimilaresCercanos
+        });
+
+        await pool.query(
+            `UPDATE incidentes
+             SET foto_url = $1,
+                 ia_diagnostico = $2,
+                 ia_confianza = $3,
+                 ia_severidad = $4,
+                 ia_recomendacion = $5,
+                 actualizado_en = NOW()
+             WHERE id = $6`,
+            [
+                nuevaFotoUrl,
+                resultadoIA.ia_diagnostico,
+                resultadoIA.ia_confianza,
+                resultadoIA.ia_severidad,
+                resultadoIA.ia_recomendacion,
+                incidente.id
+            ]
+        );
+
+        if (fotoAnteriorUrl && fotoAnteriorUrl !== nuevaFotoUrl) {
+            await eliminarImagenPorUrl(fotoAnteriorUrl);
+        }
+
+        const incidenteEnriquecido = await obtenerDetalleIncidente(incidente.id);
+        notificarEvidenciaActualizada(incidenteEnriquecido);
+
+        return {
+            ...incidenteEnriquecido,
+            ia_fuente: resultadoIA.fuente
+        };
+    } catch (error) {
+        await eliminarImagenPorUrl(nuevaFotoUrl);
+        throw error;
+    }
+};
+
+export const cambiarEstado = async (incidenteId, payload = {}, operador) => {
+    if (!esUuidValido(incidenteId)) {
+        throw crearError('El identificador del incidente no es un UUID válido', 400);
+    }
+
+    const nuevoEstado = payload?.nuevoEstado ?? payload?.nuevo_estado;
+    const motivoDesestimacion = payload?.motivoDesestimacion ?? payload?.motivo_desestimacion;
+    const notaObservacion = payload?.notaObservacion ?? payload?.nota_observacion;
+
     if (!nuevoEstado || !ESTADOS_VALIDOS.includes(nuevoEstado)) {
         throw crearError(`Estado inválido. Estados permitidos: ${ESTADOS_VALIDOS.join(', ')}`, 400);
     }
 
     if (nuevoEstado === 'DESESTIMADO') {
-        if (!motivoDesestimacion || !motivoDesestimacion.trim()) {
+        if (!motivoDesestimacion || !String(motivoDesestimacion).trim()) {
             throw crearError('El motivo de desestimación es obligatorio cuando el estado es DESESTIMADO', 400);
         }
     }
@@ -318,11 +681,10 @@ export const cambiarEstado = async (incidenteId, { nuevoEstado, motivoDesestimac
     try {
         await client.query('BEGIN');
 
-        // Obtener y bloquear incidente para garantizar coherencia en concurrencia
         const { rows: incidentes } = await client.query(
-            `SELECT id, entidad_asignada_id, estado 
-             FROM incidentes 
-             WHERE id = $1 
+            `SELECT id, entidad_asignada_id, estado
+             FROM incidentes
+             WHERE id = $1
              FOR UPDATE`,
             [incidenteId]
         );
@@ -333,7 +695,6 @@ export const cambiarEstado = async (incidenteId, { nuevoEstado, motivoDesestimac
 
         const incidenteActual = incidentes[0];
 
-        // Validar aislamiento multiorganizacional
         if (operador.rol === 'OPERADOR_ENTIDAD') {
             if (incidenteActual.entidad_asignada_id !== operador.entidad_id) {
                 throw crearError('Acceso denegado: no pertenece a la entidad asignada de este incidente', 403);
@@ -342,8 +703,7 @@ export const cambiarEstado = async (incidenteId, { nuevoEstado, motivoDesestimac
             throw crearError('Acceso no autorizado para este perfil', 403);
         }
 
-        // Si el estado no es DESESTIMADO, motivo_desestimacion DEBE ser NULL por restricción chk_motivo_desestimacion
-        const motivoFinal = nuevoEstado === 'DESESTIMADO' ? motivoDesestimacion.trim() : null;
+        const motivoFinal = nuevoEstado === 'DESESTIMADO' ? String(motivoDesestimacion).trim() : null;
 
         const { rows: actualizados } = await client.query(
             `UPDATE incidentes
@@ -355,7 +715,6 @@ export const cambiarEstado = async (incidenteId, { nuevoEstado, motivoDesestimac
             [nuevoEstado, motivoFinal, operador.id, incidenteId]
         );
 
-        // Registrar entrada en el historial de auditoría
         const { rows: nuevoHistorial } = await client.query(
             `INSERT INTO historial_estados_incidente (
                 incidente_id,
@@ -370,7 +729,7 @@ export const cambiarEstado = async (incidenteId, { nuevoEstado, motivoDesestimac
                 operador.id,
                 incidenteActual.estado,
                 nuevoEstado,
-                notaObservacion ? notaObservacion.trim() : null
+                notaObservacion ? String(notaObservacion).trim() : null
             ]
         );
 
@@ -393,11 +752,16 @@ export const cambiarEstado = async (incidenteId, { nuevoEstado, motivoDesestimac
     }
 };
 
-export const confirmarIncidente = async (incidenteId, usuarioId, fotoAdicionalUrl = null) => {
-    // 1. Verificar existencia del incidente
+export const actualizarEstadoIncidente = cambiarEstado;
+
+export const confirmarIncidente = async (incidenteId, usuarioId, fotoAdicionalUrl = null, file = null) => {
+    if (!esUuidValido(incidenteId)) {
+        throw crearError('El identificador del incidente no es un UUID válido', 400);
+    }
+
     const { rows: incidentes } = await pool.query(
-        `SELECT id, entidad_asignada_id, usuario_creador_id, confirmaciones_count, estado 
-         FROM incidentes 
+        `SELECT id, entidad_asignada_id, usuario_creador_id, confirmaciones_count, estado
+         FROM incidentes
          WHERE id = $1`,
         [incidenteId]
     );
@@ -408,12 +772,24 @@ export const confirmarIncidente = async (incidenteId, usuarioId, fotoAdicionalUr
 
     const incidente = incidentes[0];
 
-    // 2. Validar que el creador no se autoconfirme
+    if (incidente.estado === 'RESUELTO' || incidente.estado === 'DESESTIMADO') {
+        throw crearError('No se puede confirmar un incidente en estado RESUELTO o DESESTIMADO', 400);
+    }
+
     if (incidente.usuario_creador_id === usuarioId) {
         throw crearError('El creador del incidente no puede confirmar su propio reporte', 400);
     }
 
-    // 3. Insertar confirmación
+    let fotoUrlFinal = null;
+    let fotoSubidaEnStorage = false;
+
+    if (file) {
+        fotoUrlFinal = await subirImagenIncidente(file, 'confirmaciones');
+        fotoSubidaEnStorage = true;
+    } else {
+        fotoUrlFinal = sanitizarUrlFotoExterna(fotoAdicionalUrl);
+    }
+
     try {
         const { rows: confirmaciones } = await pool.query(
             `INSERT INTO confirmaciones_incidente (
@@ -422,10 +798,9 @@ export const confirmarIncidente = async (incidenteId, usuarioId, fotoAdicionalUr
                 foto_adicional_url
              ) VALUES ($1, $2, $3)
              RETURNING *`,
-            [incidenteId, usuarioId, fotoAdicionalUrl || null]
+            [incidenteId, usuarioId, fotoUrlFinal]
         );
 
-        // El trigger fn_sync_confirmaciones_count actualiza confirmaciones_count en incidentes automáticamente.
         const { rows: conteoActualizado } = await pool.query(
             `SELECT confirmaciones_count FROM incidentes WHERE id = $1`,
             [incidenteId]
@@ -444,7 +819,9 @@ export const confirmarIncidente = async (incidenteId, usuarioId, fotoAdicionalUr
             confirmaciones_count: nuevoContador
         };
     } catch (error) {
-        // Violación de restricción única uq_incidente_usuario
+        if (fotoSubidaEnStorage && fotoUrlFinal) {
+            await eliminarImagenPorUrl(fotoUrlFinal);
+        }
         if (error.code === '23505') {
             throw crearError('Ya has confirmado este incidente', 409);
         }
@@ -462,7 +839,7 @@ export const obtenerIncidentesCercanos = async (filtros = {}, usuario) => {
 
     let radioKm = parseFloat(radio_km !== undefined ? radio_km : radio);
     if (isNaN(radioKm) || radioKm <= 0) {
-        radioKm = 5; // Radio por defecto de 5 km
+        radioKm = 5;
     } else if (radioKm > 100) {
         radioKm = radioKm / 1000;
     }
@@ -472,13 +849,17 @@ export const obtenerIncidentesCercanos = async (filtros = {}, usuario) => {
     }
 
     let query = `
-        SELECT 
+        SELECT
             i.id,
             i.ticket_folio,
             i.entidad_asignada_id,
             ep.sigla AS entidad_sigla,
             ep.nombre_oficial AS entidad_nombre,
             i.usuario_creador_id,
+            uc.dni AS ciudadano_dni,
+            uc.email AS ciudadano_email,
+            uc.nombres AS ciudadano_nombres,
+            uc.apellidos AS ciudadano_apellidos,
             uc.nombres AS creador_nombres,
             uc.apellidos AS creador_apellidos,
             i.categoria_id,
@@ -504,8 +885,8 @@ export const obtenerIncidentesCercanos = async (filtros = {}, usuario) => {
             i.creado_en,
             i.actualizado_en,
             (6371 * acos(
-                LEAST(1.0, GREATEST(-1.0, 
-                    cos(radians($1)) * cos(radians(i.latitud)) * cos(radians(i.longitud) - radians($2)) + 
+                LEAST(1.0, GREATEST(-1.0,
+                    cos(radians($1)) * cos(radians(i.latitud)) * cos(radians(i.longitud) - radians($2)) +
                     sin(radians($1)) * sin(radians(i.latitud))
                 ))
             )) AS distancia_km
@@ -515,8 +896,8 @@ export const obtenerIncidentesCercanos = async (filtros = {}, usuario) => {
         LEFT JOIN usuarios uc ON i.usuario_creador_id = uc.id
         LEFT JOIN usuarios uo ON i.operador_resolucion_id = uo.id
         WHERE (6371 * acos(
-            LEAST(1.0, GREATEST(-1.0, 
-                cos(radians($1)) * cos(radians(i.latitud)) * cos(radians(i.longitud) - radians($2)) + 
+            LEAST(1.0, GREATEST(-1.0,
+                cos(radians($1)) * cos(radians(i.latitud)) * cos(radians(i.longitud) - radians($2)) +
                 sin(radians($1)) * sin(radians(i.latitud))
             ))
         )) <= $3
@@ -539,4 +920,3 @@ export const obtenerIncidentesCercanos = async (filtros = {}, usuario) => {
 };
 
 export const obtenerCercanos = obtenerIncidentesCercanos;
-

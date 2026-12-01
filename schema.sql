@@ -127,7 +127,12 @@ CREATE TABLE IF NOT EXISTS "public"."entidades_publicas" (
     "telefono_emergencia" character varying(30),
     "correo_despacho" character varying(120) NOT NULL,
     "activa" boolean DEFAULT true NOT NULL,
-    "creado_en" timestamp with time zone DEFAULT "now"() NOT NULL
+    "creado_en" timestamp with time zone DEFAULT "now"() NOT NULL,
+    "distritos_cobertura" "text"[] DEFAULT '{}'::"text"[] NOT NULL,
+    "tipo" character varying(30) DEFAULT 'MUNICIPALIDAD'::character varying NOT NULL,
+    "latitud" double precision,
+    "longitud" double precision,
+    CONSTRAINT "chk_entidades_publicas_tipo" CHECK ((("tipo")::"text" = ANY ((ARRAY['MUNICIPALIDAD'::character varying, 'EMPRESA_ESTATAL'::character varying])::"text"[])))
 );
 
 
@@ -178,6 +183,20 @@ CREATE TABLE IF NOT EXISTS "public"."incidentes" (
 ALTER TABLE "public"."incidentes" OWNER TO "postgres";
 
 
+CREATE TABLE IF NOT EXISTS "public"."notificaciones_usuario" (
+    "id" "uuid" DEFAULT "gen_random_uuid"() NOT NULL,
+    "usuario_id" "uuid" NOT NULL,
+    "titulo" character varying(120) NOT NULL,
+    "mensaje" "text" NOT NULL,
+    "tipo" character varying(50) DEFAULT 'ADVERTENCIA'::character varying,
+    "leido" boolean DEFAULT false,
+    "creado_en" timestamp with time zone DEFAULT "now"()
+);
+
+
+ALTER TABLE "public"."notificaciones_usuario" OWNER TO "postgres";
+
+
 CREATE TABLE IF NOT EXISTS "public"."usuarios" (
     "id" "uuid" DEFAULT "gen_random_uuid"() NOT NULL,
     "entidad_id" "uuid",
@@ -201,20 +220,6 @@ CREATE TABLE IF NOT EXISTS "public"."usuarios" (
 ALTER TABLE "public"."usuarios" OWNER TO "postgres";
 
 
-CREATE TABLE IF NOT EXISTS "public"."notificaciones_usuario" (
-    "id" "uuid" DEFAULT "gen_random_uuid"() NOT NULL,
-    "usuario_id" "uuid" NOT NULL,
-    "titulo" character varying(120) NOT NULL,
-    "mensaje" "text" NOT NULL,
-    "tipo" character varying(50) DEFAULT 'ADVERTENCIA'::character varying,
-    "leido" boolean DEFAULT false,
-    "creado_en" timestamp with time zone DEFAULT "now"()
-);
-
-
-ALTER TABLE "public"."notificaciones_usuario" OWNER TO "postgres";
-
-
 ALTER TABLE ONLY "public"."categorias_incidentes"
     ADD CONSTRAINT "categorias_incidentes_pkey" PRIMARY KEY ("id");
 
@@ -227,11 +232,6 @@ ALTER TABLE ONLY "public"."confirmaciones_incidente"
 
 ALTER TABLE ONLY "public"."entidades_publicas"
     ADD CONSTRAINT "entidades_publicas_pkey" PRIMARY KEY ("id");
-
-
-
-ALTER TABLE ONLY "public"."entidades_publicas"
-    ADD CONSTRAINT "entidades_publicas_ruc_key" UNIQUE ("ruc");
 
 
 
@@ -255,6 +255,11 @@ ALTER TABLE ONLY "public"."incidentes"
 
 
 
+ALTER TABLE ONLY "public"."notificaciones_usuario"
+    ADD CONSTRAINT "notificaciones_usuario_pkey" PRIMARY KEY ("id");
+
+
+
 ALTER TABLE ONLY "public"."confirmaciones_incidente"
     ADD CONSTRAINT "uq_incidente_usuario" UNIQUE ("incidente_id", "usuario_id");
 
@@ -272,11 +277,6 @@ ALTER TABLE ONLY "public"."usuarios"
 
 ALTER TABLE ONLY "public"."usuarios"
     ADD CONSTRAINT "usuarios_pkey" PRIMARY KEY ("id");
-
-
-
-ALTER TABLE ONLY "public"."notificaciones_usuario"
-    ADD CONSTRAINT "notificaciones_usuario_pkey" PRIMARY KEY ("id");
 
 
 
@@ -353,13 +353,13 @@ ALTER TABLE ONLY "public"."incidentes"
 
 
 
-ALTER TABLE ONLY "public"."usuarios"
-    ADD CONSTRAINT "usuarios_entidad_id_fkey" FOREIGN KEY ("entidad_id") REFERENCES "public"."entidades_publicas"("id") ON DELETE SET NULL;
-
-
-
 ALTER TABLE ONLY "public"."notificaciones_usuario"
     ADD CONSTRAINT "notificaciones_usuario_usuario_id_fkey" FOREIGN KEY ("usuario_id") REFERENCES "public"."usuarios"("id") ON DELETE CASCADE;
+
+
+
+ALTER TABLE ONLY "public"."usuarios"
+    ADD CONSTRAINT "usuarios_entidad_id_fkey" FOREIGN KEY ("entidad_id") REFERENCES "public"."entidades_publicas"("id") ON DELETE SET NULL;
 
 
 
@@ -412,15 +412,15 @@ GRANT ALL ON TABLE "public"."incidentes" TO "service_role";
 
 
 
-GRANT ALL ON TABLE "public"."usuarios" TO "anon";
-GRANT ALL ON TABLE "public"."usuarios" TO "authenticated";
-GRANT ALL ON TABLE "public"."usuarios" TO "service_role";
-
-
-
 GRANT ALL ON TABLE "public"."notificaciones_usuario" TO "anon";
 GRANT ALL ON TABLE "public"."notificaciones_usuario" TO "authenticated";
 GRANT ALL ON TABLE "public"."notificaciones_usuario" TO "service_role";
+
+
+
+GRANT ALL ON TABLE "public"."usuarios" TO "anon";
+GRANT ALL ON TABLE "public"."usuarios" TO "authenticated";
+GRANT ALL ON TABLE "public"."usuarios" TO "service_role";
 
 
 

@@ -3,6 +3,7 @@ import * as otplib from 'otplib';
 import qrcode from 'qrcode';
 import { pool } from '../config/db.js';
 import { firmarToken } from '../utils/jwt.js';
+import { logger } from '../utils/logger.js';
 
 const crearError = (mensaje, statusCode = 400) => {
     const error = new Error(mensaje);
@@ -264,7 +265,7 @@ export const consultarDniEnReniec = async (dni) => {
             nombreCompleto
         };
     } catch (error) {
-        console.error('Error al consultar servicio externo de DNI:', error.message);
+        logger.error({ err: error, dni }, 'Error al consultar servicio externo de DNI');
         return null;
     }
 };

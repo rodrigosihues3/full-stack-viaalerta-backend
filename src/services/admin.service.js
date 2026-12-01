@@ -1,6 +1,7 @@
 import bcrypt from 'bcryptjs';
 import { pool } from '../config/db.js';
 import { notificarNuevaNotificacion } from './socket.service.js';
+import { esUuidValido } from '../utils/validators.js';
 
 const crearError = (mensaje, statusCode = 400) => {
     const error = new Error(mensaje);
@@ -12,18 +13,22 @@ const crearError = (mensaje, statusCode = 400) => {
  * Obtiene métricas globales de gobernanza para el SUPER_ADMIN.
  */
 export const obtenerMetricas = async () => {
-    // 1. Entidades públicas registradas y desglose
-    const { rows: entidadesRows } = await pool.query(`
-        SELECT 
-            COUNT(*)::INT AS total,
-            COUNT(CASE WHEN UPPER(sigla) = 'MML' THEN 1 END)::INT AS mml,
-            COUNT(CASE WHEN UPPER(sigla) = 'SEDAPAL' THEN 1 END)::INT AS sedapal
-        FROM entidades_publicas
+    // 1. Entidades públicas activas y agrupación dinámica con conteo de incidentes
+    const { rows: entidadesListaRows } = await pool.query(`
+        SELECT
+            ep.sigla,
+            ep.tipo,
+            COUNT(i.id)::INT AS total
+        FROM entidades_publicas ep
+        LEFT JOIN incidentes i ON i.entidad_asignada_id = ep.id
+        WHERE ep.activa = TRUE
+        GROUP BY ep.id, ep.sigla, ep.tipo
+        ORDER BY ep.tipo ASC, ep.sigla ASC
     `);
 
     // 2. Operadores y ciudadanos
     const { rows: usuariosRows } = await pool.query(`
-        SELECT 
+        SELECT
             COUNT(CASE WHEN rol = 'OPERADOR_ENTIDAD' THEN 1 END)::INT AS total_operadores,
             COUNT(CASE WHEN rol = 'CIUDADANO' THEN 1 END)::INT AS total_ciudadanos
         FROM usuarios
@@ -31,16 +36,16 @@ export const obtenerMetricas = async () => {
 
     // 3. Incidentes para cálculo de fiabilidad global
     const { rows: incidentesRows } = await pool.query(`
-        SELECT 
+        SELECT
             COUNT(*)::INT AS total_incidentes,
             COUNT(CASE WHEN estado != 'DESESTIMADO' THEN 1 END)::INT AS incidentes_validos,
             COUNT(CASE WHEN estado = 'DESESTIMADO' THEN 1 END)::INT AS incidentes_desestimados
         FROM incidentes
     `);
 
-    const totalEntidades = entidadesRows[0]?.total || 0;
-    const mmlCount = entidadesRows[0]?.mml || 0;
-    const sedapalCount = entidadesRows[0]?.sedapal || 0;
+    const totalEntidades = entidadesListaRows.length;
+    const municipalesCount = entidadesListaRows.filter((e) => e.tipo === 'MUNICIPALIDAD').length;
+    const sedapalCount = entidadesListaRows.filter((e) => e.tipo === 'EMPRESA_ESTATAL').length;
 
     const totalOperadores = usuariosRows[0]?.total_operadores || 0;
     const totalCiudadanos = usuariosRows[0]?.total_ciudadanos || 0;
@@ -48,7 +53,7 @@ export const obtenerMetricas = async () => {
     const totalIncidentes = incidentesRows[0]?.total_incidentes || 0;
     const incidentesValidos = incidentesRows[0]?.incidentes_validos || 0;
 
-    let fiabilidadGlobal = 100.00;
+    let fiabilidadGlobal = 100.0;
     if (totalIncidentes > 0) {
         fiabilidadGlobal = Number(((incidentesValidos / totalIncidentes) * 100).toFixed(2));
     }
@@ -56,9 +61,14 @@ export const obtenerMetricas = async () => {
     return {
         total_entidades: totalEntidades,
         desglose_entidades: {
-            MML: mmlCount,
+            MML: municipalesCount,
             SEDAPAL: sedapalCount
         },
+        desglose_entidades_lista: entidadesListaRows.map((row) => ({
+            sigla: row.sigla,
+            tipo: row.tipo,
+            total: row.total
+        })),
         total_operadores: totalOperadores,
         total_ciudadanos: totalCiudadanos,
         fiabilidad_global: fiabilidadGlobal
@@ -70,12 +80,12 @@ export const obtenerMetricas = async () => {
  */
 export const listarUsuarios = async () => {
     const { rows } = await pool.query(`
-        SELECT 
+        SELECT
             u.id, u.dni, u.email, u.nombres, u.apellidos, u.rol, u.activo, u.dos_pasos_activo,
             u.entidad_id, ep.nombre_oficial AS entidad_nombre, u.creado_en,
             COUNT(i.id)::INT AS total_reportes,
             COUNT(CASE WHEN i.estado = 'DESESTIMADO' THEN 1 END)::INT AS reportes_desestimados,
-            COUNT(CASE WHEN i.estado IN ('EVALUACION', 'REPARACION', 'RESUELTO') THEN 1 END)::INT AS reportes_validos
+            COUNT(CASE WHEN i.estado IS NOT NULL AND i.estado != 'DESESTIMADO' THEN 1 END)::INT AS reportes_validos
         FROM usuarios u
         LEFT JOIN entidades_publicas ep ON ep.id = u.entidad_id
         LEFT JOIN incidentes i ON i.usuario_creador_id = u.id
@@ -83,14 +93,14 @@ export const listarUsuarios = async () => {
         ORDER BY u.creado_en DESC
     `);
 
-    return rows.map(u => {
+    return rows.map((u) => {
         const totalReportes = parseInt(u.total_reportes, 10) || 0;
         const reportesValidos = parseInt(u.reportes_validos, 10) || 0;
         const reportesDesestimados = parseInt(u.reportes_desestimados, 10) || 0;
 
-        let fiabilidad_pct = 100;
-        if (totalReportes > 0) {
-            fiabilidad_pct = Math.round((reportesValidos / totalReportes) * 100);
+        let fiabilidad_pct = null;
+        if (u.rol === 'CIUDADANO' && totalReportes > 0) {
+            fiabilidad_pct = Math.round((reportesValidos * 100.0) / totalReportes);
         }
 
         return {
@@ -118,6 +128,10 @@ export const listarUsuarios = async () => {
  * Impide que un Superadmin se desactive a sí mismo.
  */
 export const cambiarEstadoUsuario = async (adminId, usuarioId, activo) => {
+    if (!esUuidValido(usuarioId)) {
+        throw crearError('El identificador de usuario no es un UUID válido', 400);
+    }
+
     if (adminId === usuarioId) {
         throw crearError('No es posible modificar el estado operativo de su propia cuenta de Superadmin', 400);
     }
@@ -145,6 +159,10 @@ export const cambiarEstadoUsuario = async (adminId, usuarioId, activo) => {
  * Emite una notificación institucional a un usuario.
  */
 export const notificarUsuario = async (usuarioId, { titulo, mensaje, tipo, severidad }, ioInstance = null) => {
+    if (!esUuidValido(usuarioId)) {
+        throw crearError('El identificador de usuario no es un UUID válido', 400);
+    }
+
     if (!titulo || !String(titulo).trim()) {
         throw crearError('El título de la notificación es obligatorio', 400);
     }
@@ -182,6 +200,10 @@ export const notificarUsuario = async (usuarioId, { titulo, mensaje, tipo, sever
  * Retorna las notificaciones de un usuario ordenadas por fecha descendente.
  */
 export const obtenerNotificacionesDeUsuario = async (usuarioId) => {
+    if (!esUuidValido(usuarioId)) {
+        throw crearError('El identificador de usuario no es un UUID válido', 400);
+    }
+
     const { rows } = await pool.query(
         `SELECT id, usuario_id, titulo, mensaje, tipo, leido, creado_en
          FROM notificaciones_usuario
@@ -196,6 +218,10 @@ export const obtenerNotificacionesDeUsuario = async (usuarioId) => {
  * Marca una notificación como leída.
  */
 export const marcarNotificacionLeida = async (usuarioId, notificacionId) => {
+    if (!esUuidValido(notificacionId)) {
+        throw crearError('El identificador de notificación no es un UUID válido', 400);
+    }
+
     const { rows } = await pool.query(
         `UPDATE notificaciones_usuario
          SET leido = TRUE
@@ -235,6 +261,10 @@ export const crearOperadorInstitucional = async (datos) => {
     // 1. Validar campos obligatorios
     if (!nombres || !apellidos || !dni || !email || !password || !entidad_id) {
         throw crearError('Todos los campos son obligatorios: nombres, apellidos, dni, email, password y entidad_id', 400);
+    }
+
+    if (!esUuidValido(entidad_id)) {
+        throw crearError('El identificador de entidad no es un UUID válido', 400);
     }
 
     const nombresTrim = String(nombres).trim();
@@ -297,5 +327,3 @@ export const crearOperadorInstitucional = async (datos) => {
         entidad_sigla: entidad.sigla
     };
 };
-
-

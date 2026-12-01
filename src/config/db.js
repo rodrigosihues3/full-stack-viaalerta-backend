@@ -1,4 +1,5 @@
 import pg from 'pg';
+import { logger } from '../utils/logger.js';
 
 const { Pool } = pg;
 
@@ -6,14 +7,21 @@ export const pool = new Pool({
     connectionString: process.env.DATABASE_URL,
     ssl: {
         rejectUnauthorized: false
-    }
+    },
+    max: 10,
+    idleTimeoutMillis: 30000,
+    connectionTimeoutMillis: 10000
+});
+
+pool.on('error', (err) => {
+    logger.error({ err }, 'Error inesperado en cliente inactivo de pg.Pool');
 });
 
 // Verificación inicial de conexión
 pool.query('SELECT NOW()', (err, res) => {
     if (err) {
-        console.error('✖ Error al conectar con PostgreSQL en Supabase:', err.message);
+        logger.error({ err }, 'Error al conectar con PostgreSQL en Supabase');
     } else {
-        console.log('✔ Conexión exitosa a PostgreSQL en Supabase:', res.rows[0].now);
+        logger.info({ db_time: res.rows[0].now }, 'Conexión exitosa a PostgreSQL en Supabase');
     }
 });
