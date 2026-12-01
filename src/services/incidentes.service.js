@@ -10,6 +10,7 @@ import { obtenerUbicacionPorCoordenadas } from './geocoding.service.js';
 import { subirImagenIncidente, eliminarImagenPorUrl } from './storage.service.js';
 import { analizarIncidenteConIA } from './ia.service.js';
 import { esUuidValido, normalizarTexto } from '../utils/validators.js';
+import { logger } from '../utils/logger.js';
 
 const ESTADOS_VALIDOS = ['REGISTRADO', 'EVALUACION', 'REPARACION', 'RESUELTO', 'DESESTIMADO'];
 const CATEGORIAS_EMPRESA_ESTATAL = new Set(['CAT-03', 'CAT-04']);
@@ -658,6 +659,61 @@ export const actualizarEvidenciaIncidente = async (incidenteId, usuario, file = 
     }
 };
 
+const ESTADOS_NOTIFICABLES = new Set(['EVALUACION', 'REPARACION', 'RESUELTO', 'DESESTIMADO']);
+
+const construirNotificacionCambioEstado = ({
+    ticketFolio,
+    entidadNombre,
+    distrito,
+    nuevoEstado,
+    notaObservacion,
+    motivoDesestimacion
+}) => {
+    if (!ESTADOS_NOTIFICABLES.has(nuevoEstado)) {
+        return null;
+    }
+
+    const notaLimpia = notaObservacion ? String(notaObservacion).trim() : '';
+    const motivoLimpio = motivoDesestimacion ? String(motivoDesestimacion).trim() : '';
+    const entidad = entidadNombre || 'La entidad competente';
+    const zona = distrito || 'tu distrito';
+
+    let tipo;
+    let titulo;
+    let mensaje;
+
+    switch (nuevoEstado) {
+        case 'EVALUACION':
+            tipo = 'ACTUALIZACION_ESTADO';
+            titulo = `[${ticketFolio}] Reporte en evaluación`;
+            mensaje = `${entidad} inició la evaluación técnica de tu reporte en ${zona}.${notaLimpia ? ` Observación: ${notaLimpia}` : ''}`;
+            break;
+        case 'REPARACION':
+            tipo = 'ACTUALIZACION_ESTADO';
+            titulo = `[${ticketFolio}] Reparación en curso`;
+            mensaje = `${entidad} desplegó labores de reparación para tu reporte en ${zona}.${notaLimpia ? ` Observación: ${notaLimpia}` : ''}`;
+            break;
+        case 'RESUELTO':
+            tipo = 'RESOLUCION';
+            titulo = `[${ticketFolio}] Incidente resuelto`;
+            mensaje = `${entidad} marcó como resuelto tu reporte en ${zona}.${notaLimpia ? ` Nota de cierre: ${notaLimpia}` : ''}`;
+            break;
+        case 'DESESTIMADO':
+            tipo = 'DESESTIMACION';
+            titulo = `[${ticketFolio}] Reporte desestimado`;
+            mensaje = `${entidad} desestimó tu reporte en ${zona}. Motivo: ${motivoLimpio}`;
+            break;
+        default:
+            return null;
+    }
+
+    return {
+        tipo,
+        titulo: titulo.slice(0, 120),
+        mensaje
+    };
+};
+
 export const cambiarEstado = async (incidenteId, payload = {}, operador) => {
     if (!esUuidValido(incidenteId)) {
         throw crearError('El identificador del incidente no es un UUID válido', 400);
@@ -682,10 +738,13 @@ export const cambiarEstado = async (incidenteId, payload = {}, operador) => {
         await client.query('BEGIN');
 
         const { rows: incidentes } = await client.query(
-            `SELECT id, entidad_asignada_id, estado
-             FROM incidentes
-             WHERE id = $1
-             FOR UPDATE`,
+            `SELECT i.id, i.ticket_folio, i.estado, i.usuario_creador_id,
+                    i.entidad_asignada_id, i.distrito,
+                    ep.nombre_oficial AS entidad_nombre
+             FROM incidentes i
+             INNER JOIN entidades_publicas ep ON i.entidad_asignada_id = ep.id
+             WHERE i.id = $1
+             FOR UPDATE OF i`,
             [incidenteId]
         );
 
@@ -704,6 +763,7 @@ export const cambiarEstado = async (incidenteId, payload = {}, operador) => {
         }
 
         const motivoFinal = nuevoEstado === 'DESESTIMADO' ? String(motivoDesestimacion).trim() : null;
+        const notaFinal = notaObservacion ? String(notaObservacion).trim() : null;
 
         const { rows: actualizados } = await client.query(
             `UPDATE incidentes
@@ -729,17 +789,57 @@ export const cambiarEstado = async (incidenteId, payload = {}, operador) => {
                 operador.id,
                 incidenteActual.estado,
                 nuevoEstado,
-                notaObservacion ? String(notaObservacion).trim() : null
+                notaFinal
             ]
         );
 
+        let notificacionCreada = null;
+        if (incidenteActual.estado !== nuevoEstado) {
+            const plantilla = construirNotificacionCambioEstado({
+                ticketFolio: incidenteActual.ticket_folio,
+                entidadNombre: incidenteActual.entidad_nombre,
+                distrito: incidenteActual.distrito,
+                nuevoEstado,
+                notaObservacion: notaFinal,
+                motivoDesestimacion: motivoFinal
+            });
+
+            if (plantilla && incidenteActual.usuario_creador_id) {
+                const { rows: notifRows } = await client.query(
+                    `INSERT INTO notificaciones_usuario (usuario_id, titulo, mensaje, tipo)
+                     VALUES ($1, $2, $3, $4)
+                     RETURNING *`,
+                    [
+                        incidenteActual.usuario_creador_id,
+                        plantilla.titulo,
+                        plantilla.mensaje,
+                        plantilla.tipo
+                    ]
+                );
+                notificacionCreada = notifRows[0];
+            }
+        }
+
         await client.query('COMMIT');
+
         notificarCambioEstado({
             incidenteId,
             entidadId: actualizados[0].entidad_asignada_id,
             nuevoEstado,
             historial: nuevoHistorial[0]
         });
+
+        if (notificacionCreada) {
+            try {
+                notificarNuevaNotificacion(incidenteActual.usuario_creador_id, notificacionCreada);
+            } catch (socketError) {
+                logger.warn(
+                    { err: socketError, incidenteId, usuarioId: incidenteActual.usuario_creador_id },
+                    'Error al emitir notificacion:nueva tras cambio de estado'
+                );
+            }
+        }
+
         return {
             ...actualizados[0],
             historial: nuevoHistorial[0]
